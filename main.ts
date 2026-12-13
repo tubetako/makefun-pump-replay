@@ -1,26 +1,39 @@
-// Paper-trading bot for the pump.fun replay: momentum with a volume gate,
-// hard take-profit / stop-loss / trailing exit, and small size so one bad
-// coin cannot sink the run. Deterministic: no clock, no randomness.
-// Dec 13 free replay variant: tiny size (0.025 SOL), stricter buy
-// ratio than the sprint bots, fastest exits. Dev-window lesson:
-// big momentum chases lost; small size + quick exit lost least.
+// Pump.fun 6h free paper replay bot (Dec 13 window).
+// Lesson from the dev window: chasing big momentum lost heavily;
+// tiny positions with fast, mechanical exits lost the least.
+// So: 0.025 SOL clips, a buy-ratio gate before any entry, hard
+// take-profit / stop-loss / trailing exits, deterministic order.
 import { runBot } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
-const P = { spendSol: 0.025, minRealSol: 4, maxRealSol: 80,
-  momentum: 0.025, minBuys: 4, buyRatio: 1.25,
-  takeProfit: 0.16, stopLoss: 0.07, trail: 0.1, maxHoldSlots: 220 };
+const CFG = {
+  clipSol: 0.025,          // one rug cannot sink the run
+  minReserveSol: 4,        // skip dust pools
+  momentum: 0.025,         // 12-print price lift required
+  minBuys: 4,
+  buyRatio: 1.25,          // buyers must outspend sellers
+  takeProfit: 0.16,
+  stopLoss: 0.07,
+  trail: 0.1,
+  maxHoldSlots: 220,
+  maxPositions: 5,         // spread risk, never concentrate
+};
 
-interface MintState { prices: number[]; buys: number; sells: number; buySol: number; sellSol: number; lastSlot: number; realSol: number; }
-interface Held { entryPrice: number; peak: number; sinceSlot: number; }
-const mints = new Map<string, MintState>();
-const held = new Map<string, Held>();
+interface Track {
+  prints: number[]; buys: number; buySol: number; sellSol: number;
+  lastSlot: number; reserveSol: number;
+}
+interface Position { entry: number; peak: number; since: number }
+
+const tracks = new Map<string, Track>();
+const positions = new Map<string, Position>();
 const traded = new Set<string>();
 let firstSlot = -1;
 
-function priceOf(vq: string, vt: string): number {
-  const q = Number(BigInt(vq)) / 1e9; const t = Number(BigInt(vt));
-  return t > 0 ? q / t : 0;
+function markPrice(vq: string, vt: string): number {
+  const quote = Number(BigInt(vq)) / 1e9;
+  const tokens = Number(BigInt(vt));
+  return tokens > 0 ? quote / tokens : 0;
 }
 
 const bot = {
@@ -28,61 +41,92 @@ const bot = {
     if (firstSlot < 0) firstSlot = batch.slot;
     const orders: OrderInput[] = [];
     const marks = new Map(batch.marks.map((m) => [m.mint, m]));
+
     for (const ev of batch.events) {
       if (ev.event !== 'TradeEvent') continue;
-      let s = mints.get(ev.mint);
-      if (!s) { s = { prices: [], buys: 0, sells: 0, buySol: 0, sellSol: 0, lastSlot: batch.slot, realSol: 0 }; mints.set(ev.mint, s); }
-      const p = priceOf(ev.virtual_quote_reserves, ev.virtual_token_reserves);
-      if (p > 0) { s.prices.push(p); if (s.prices.length > 40) s.prices.shift(); }
+      let t = tracks.get(ev.mint);
+      if (!t) {
+        t = { prints: [], buys: 0, buySol: 0, sellSol: 0,
+          lastSlot: batch.slot, reserveSol: 0 };
+        tracks.set(ev.mint, t);
+      }
+      const price = markPrice(ev.virtual_quote_reserves,
+        ev.virtual_token_reserves);
+      if (price > 0) {
+        t.prints.push(price);
+        if (t.prints.length > 40) t.prints.shift();
+      }
       const sol = Number(BigInt(ev.quote_amount)) / 1e9;
-      if (ev.is_buy) { s.buys++; s.buySol += sol; } else { s.sells++; s.sellSol += sol; }
-      s.lastSlot = batch.slot; s.realSol = Number(BigInt(ev.real_quote_reserves)) / 1e9;
+      if (ev.is_buy) { t.buys++; t.buySol += sol; }
+      else { t.sellSol += sol; }
+      t.lastSlot = batch.slot;
+      t.reserveSol = Number(BigInt(ev.real_quote_reserves)) / 1e9;
     }
-    // exits first
+
+    // Exits before entries: free the slot, bank the result.
     for (const pos of state.account.positions) {
-      const h = held.get(pos.mint); const mark = marks.get(pos.mint);
-      if (!h || !mark) continue;
-      const p = priceOf(mark.virtual_quote_reserves, mark.virtual_token_reserves);
-      if (p <= 0) continue;
-      h.peak = Math.max(h.peak, p);
-      const ret = p / h.entryPrice - 1;
-      const aged = batch.slot - h.sinceSlot > P.maxHoldSlots;
-      if (ret >= P.takeProfit || ret <= -P.stopLoss || aged ||
-          (ret > 0.15 && p < h.peak * (1 - P.trail))) {
-        orders.push({ side: 'sell', mint: pos.mint, token_amount: pos.token_amount, max_slippage_bps: 1500 });
-        held.delete(pos.mint);
+      const held = positions.get(pos.mint);
+      const mark = marks.get(pos.mint);
+      if (!held || !mark) continue;
+      const price = markPrice(mark.virtual_quote_reserves,
+        mark.virtual_token_reserves);
+      if (price <= 0) continue;
+      held.peak = Math.max(held.peak, price);
+      const ret = price / held.entry - 1;
+      const aged = batch.slot - held.since > CFG.maxHoldSlots;
+      const trailing = ret > 0.15 && price < held.peak * (1 - CFG.trail);
+      if (ret >= CFG.takeProfit || ret <= -CFG.stopLoss || aged || trailing) {
+        orders.push({ side: 'sell', mint: pos.mint,
+          token_amount: pos.token_amount, max_slippage_bps: 1500 });
+        positions.delete(pos.mint);
       }
     }
-    // entries: strongest momentum first, deterministic order
-    const open = state.account.positions.length - orders.filter((o) => o.side === 'sell').length;
-    const cash = Number(BigInt(state.account.cash_lamports)) / 1e9;
+
+    const openCount = state.account.positions.length -
+      orders.filter((o) => o.side === 'sell').length;
+    const cashSol = Number(BigInt(state.account.cash_lamports)) / 1e9;
+    // Late in the window, if we barely traded, loosen slightly so
+    // idle cash still gets a chance to work.
     const explore = batch.slot - firstSlot > 18000 && traded.size < 24;
-    const cands: { mint: string; score: number; price: number; realSol: number }[] = [];
-    for (const [mint, s] of mints) {
-      if (held.has(mint) || s.prices.length < 6 || batch.slot - s.lastSlot > 120) continue;
-      const now = s.prices[s.prices.length - 1];
-      const then = s.prices[Math.max(0, s.prices.length - 12)];
-      const mom = then > 0 ? now / then - 1 : 0;
-      const ratio = s.buySol / Math.max(0.001, s.sellSol);
-      const strong = mom >= P.momentum && s.buys >= P.minBuys && ratio >= P.buyRatio;
-      if (strong || (explore && s.buys >= 8 && ratio >= 1.2 && mom > -0.05))
-        cands.push({ mint, score: mom * Math.min(3, ratio), price: now, realSol: s.realSol });
+
+    interface Candidate { mint: string; score: number; price: number; reserveSol: number }
+    const candidates: Candidate[] = [];
+    for (const [mint, t] of tracks) {
+      if (positions.has(mint) || t.prints.length < 6) continue;
+      if (batch.slot - t.lastSlot > 120) continue;
+      if (t.reserveSol < CFG.minReserveSol) continue;
+      const now = t.prints[t.prints.length - 1];
+      const then = t.prints[Math.max(0, t.prints.length - 12)];
+      const momentum = then > 0 ? now / then - 1 : 0;
+      const ratio = t.buySol / Math.max(0.001, t.sellSol);
+      const strong = momentum >= CFG.momentum && t.buys >= CFG.minBuys &&
+        ratio >= CFG.buyRatio;
+      const exploratory = explore && t.buys >= 8 && ratio >= 1.2 &&
+        momentum > -0.05;
+      if (strong || exploratory) {
+        candidates.push({ mint, price: now, reserveSol: t.reserveSol,
+          score: momentum * Math.min(3, ratio) });
+      }
     }
-    cands.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
-    let slots = Math.max(0, 5 - open);
-    for (const c of cands) {
+    // Deterministic: strongest first, mint as tie-break.
+    candidates.sort((a, b) => b.score - a.score ||
+      (a.mint < b.mint ? -1 : 1));
+
+    let slots = Math.max(0, CFG.maxPositions - openCount);
+    for (const c of candidates) {
       if (slots <= 0 || orders.length >= 12) break;
-      const mark = marks.get(c.mint);
-      // real reserve estimate from latest event is in marks only when held;
-      // size conservatively so the 1%-of-reserve cap rarely binds.
-      // cap by 0.8% of real reserve: the harness rejects buys above
-      // 1% of it, and rejected orders still cost time in the replay
-      const spend = Math.min(P.spendSol, cash * 0.08, c.realSol * 0.008);
-      if (spend < 0.03) continue;
+      // Cap at 0.8% of the real reserve: the harness rejects buys
+      // above 1% of it, and a rejected order still costs replay time.
+      const spend = Math.min(CFG.clipSol, cashSol * 0.08,
+        c.reserveSol * 0.008);
+      if (spend < 0.015) continue;
       orders.push({ side: 'buy', mint: c.mint,
-        quote_lamports: BigInt(Math.floor(spend * 1e9)).toString(), max_slippage_bps: 1200 });
-      held.set(c.mint, { entryPrice: c.price, peak: c.price, sinceSlot: batch.slot });
-      traded.add(c.mint); slots--;
+        quote_lamports: BigInt(Math.floor(spend * 1e9)).toString(),
+        max_slippage_bps: 1200 });
+      positions.set(c.mint,
+        { entry: c.price, peak: c.price, since: batch.slot });
+      traded.add(c.mint);
+      slots--;
     }
     return orders;
   },
